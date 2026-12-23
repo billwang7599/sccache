@@ -669,6 +669,16 @@ fn without_cl_env_vars(env_vars: &[(OsString, OsString)]) -> Vec<(OsString, OsSt
         .collect()
 }
 
+// cl.exe and clang-cl document `/Fo:path` and `/Fd:path` as well as `/Fopath`.
+fn strip_fo_fd_colon(arg: &Argument<ArgData>, path: &Path) -> PathBuf {
+    if let Some("-Fo" | "/Fo" | "-Fd" | "/Fd") = arg.flag_str()
+        && let Some(p) = path.to_str().and_then(|p| p.strip_prefix(':'))
+    {
+        return PathBuf::from(p);
+    }
+    path.to_path_buf()
+}
+
 pub fn parse_arguments(
     arguments: &[OsString],
     cwd: &Path,
@@ -723,11 +733,15 @@ pub fn parse_arguments(
                 common_args.push(arg.to_os_string());
             }
             Some(Output(out)) => {
+                let out = strip_fo_fd_colon(&arg, out);
                 output_arg = Some(out.clone());
                 // Can't usefully cache output that goes to nul anyway,
                 // and it breaks reading entries from cache.
                 if out.as_os_str() == "nul" {
                     cannot_cache!("output to nul")
+                }
+                if out.as_os_str().is_empty() || out.to_string_lossy().starts_with(':') {
+                    cannot_cache!("invalid output path")
                 }
             }
             Some(DepFile(p)) => {
@@ -735,7 +749,7 @@ pub fn parse_arguments(
                 // The preprocessor writes the dependency file, and a preprocessor cache hit skips it.
                 too_hard_for_preprocessor_cache_mode = Some(arg.to_os_string());
             }
-            Some(ProgramDatabase(p)) => pdb = Some(p.clone()),
+            Some(ProgramDatabase(p)) => pdb = Some(strip_fo_fd_colon(&arg, p)),
             Some(DebugInfo) => debug_info = true,
             Some(PreprocessorArgument(_))
             | Some(PreprocessorArgumentPath(_))
@@ -1091,6 +1105,9 @@ pub fn parse_arguments(
                 // artifact.
                 if p.as_os_str().to_string_lossy().ends_with(['\\', '/']) {
                     cannot_cache!("shared pdb");
+                }
+                if p.as_os_str().is_empty() || p.to_string_lossy().starts_with(':') {
+                    cannot_cache!("invalid pdb path");
                 }
                 // Append the default .pdb prefix if none was given, like how MSVC does.
                 let path = if p.extension().is_none() {
@@ -3746,6 +3763,51 @@ mod test {
             o => panic!("Got unexpected parse result: {:?}", o),
         };
         assert_eq!(Path::new("pdb\\foo.pdb"), a.outputs["pdb"].path);
+    }
+
+    #[test]
+    fn test_parse_arguments_output_colon() {
+        for (fo, expected) in [
+            ("/Fo:foo.obj", "foo.obj"),
+            ("-Fo:foo.obj", "foo.obj"),
+            ("/Fo:out/", "out/foo.obj"),
+            ("/Fofoo.obj", "foo.obj"),
+        ] {
+            for parse in [parse_arguments, parse_arguments_clang] {
+                let a = match parse(ovec!["-c", "foo.c", fo]) {
+                    CompilerArguments::Ok(a) => a,
+                    o => panic!("Got unexpected parse result for {fo}: {:?}", o),
+                };
+                assert_eq!(Path::new(expected), a.outputs["obj"].path, "{fo}");
+            }
+        }
+
+        for fo in ["/Fo:", "-Fo", "/Fo::foo.obj"] {
+            assert_eq!(
+                CompilerArguments::CannotCache("invalid output path", None),
+                parse_arguments_clang(ovec!["-c", "foo.c", fo]),
+                "{fo}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_pdb_colon() {
+        for fd in ["/Fd:foo.pdb", "-Fd:foo.pdb", "/Fd:foo"] {
+            let a = match parse_arguments(ovec!["-c", "foo.c", "-Zi", fd, "-Fofoo.obj"]) {
+                CompilerArguments::Ok(a) => a,
+                o => panic!("Got unexpected parse result for {fd}: {:?}", o),
+            };
+            assert_eq!(Path::new("foo.pdb"), a.outputs["pdb"].path, "{fd}");
+        }
+
+        for fd in ["/Fd:", "-Fd", "/Fd::foo.pdb"] {
+            assert_eq!(
+                CompilerArguments::CannotCache("invalid pdb path", None),
+                parse_arguments(ovec!["-c", "foo.c", "-Zi", fd, "-Fofoo.obj"]),
+                "{fd}"
+            );
+        }
     }
 
     #[test]
